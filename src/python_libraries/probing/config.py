@@ -92,6 +92,18 @@ ENCODERS = {
         'concepts' : (('dictionary', DICTIONARIES_PATH + 'train_gnn_mul_walks_10_ep_no_test_edges_sct_dict.npz'), 'id'),
         'relations' : (WALKS_MODEL, 'fsn')
     },
+    # GNN sim without the top level hierarchy as node type, keeping the relationship types
+    'gnn_sim_no_node_types' : {
+        'log_name' : 'GNN_sim_no_node_types',
+        'concepts' : (('dictionary', DICTIONARIES_PATH + 'train_gnn_sim_10_ep_no_test_edges_no_node_types_sct_dict.npz'), 'id'),
+        'relations' : (FINE_TUNED_ST_MODEL, 'fsn')
+    },
+    # Homogeneous GNN sim, without node types nor relationship types
+    'gnn_sim_homogeneous' : {
+        'log_name' : 'GNN_sim_homogeneous',
+        'concepts' : (('dictionary', DICTIONARIES_PATH + 'train_gnn_sim_10_ep_no_test_edges_no_node_types_no_relation_types_sct_dict.npz'), 'id'),
+        'relations' : (FINE_TUNED_ST_MODEL, 'fsn')
+    },
 
     # LLM2Vec
     'mistral' : {
@@ -133,7 +145,9 @@ PROBES = {
         'l1_regularization' : 0.01,
         'l2_regularization' : 0.01,
         'optimizer_function' : 'adamax',
-        'learning_rate' : 0.001
+        'learning_rate' : 0.001,
+        'standardize_inputs' : False,
+        'normalize_targets' : False
     },
 
     # Simpler probe, used to assess the effect of the probe capacity
@@ -149,6 +163,28 @@ PROBES = {
         'l1_regularization' : 0.01,
         'l2_regularization' : 0.01,
         'optimizer_function' : 'adam',
-        'learning_rate' : 0.001
+        'learning_rate' : 0.001,
+        'standardize_inputs' : False,
+        'normalize_targets' : False
+    },
+
+    # Linear probe, without hidden layers, used to assess how readily the information can be decoded.
+    # Its inputs are standardized and, for the retrieval tasks, its targets are L2-normalized and scaled by the
+    # square root of their dimension, as a linear probe is sensitive to the scale of the embeddings
+    'linear' : {
+        'batch_size' : 1024,
+        'epochs' : 50,
+        'dense_layers' : [],
+        'activation_function' : None,
+        'kernel_initializer' : 'glorot_uniform',
+        'dropout_layers' : None,
+        'batch_normalization' : None,
+        'regularization_type' : None,
+        'l1_regularization' : 0.01,
+        'l2_regularization' : 0.01,
+        'optimizer_function' : 'adam',
+        'learning_rate' : 0.001,
+        'standardize_inputs' : True,
+        'normalize_targets' : True
     }
 }

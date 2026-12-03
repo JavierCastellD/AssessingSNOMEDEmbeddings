@@ -26,6 +26,8 @@ def preprocess_fsn(fsn : str):
 class SnomedData(Dataset):
     """Class that representents a Heterogeneous Graph derived from SNOMED CT so that it can be used for GNN tasks.
     Semantic tags or top level concepts are used as classes, whereas each concept is considered an entity/individual.
+    Alternatively, all the concepts can be assigned the same class, and all the relationships the same type, so that
+    the graph becomes homogeneous.
     Initial feature vectors are defined by using an EmbeddingModel on the different descriptions/names of each concept.
 
     Attributes:
@@ -42,7 +44,8 @@ class SnomedData(Dataset):
             Dictionary that allows the transformation from a SNOMED CT int to its corresponding index position.
     """
     def __init__(self, root : str, snomed : Snomed, embedding_model : EmbeddingModel = None,
-                 class_as_semantic_tag : bool = False, excluded_subjects : set[int] = None):
+                 class_as_semantic_tag : bool = False, excluded_subjects : set[int] = None,
+                 node_types : bool = True, relation_types : bool = True):
         """
         Parameters:
             root (str):
@@ -60,6 +63,12 @@ class SnomedData(Dataset):
                 test concepts of the probing tasks). The concepts are still added as nodes, with their
                 feature vectors, so that embeddings can be generated for them. If None, all relationships
                 are kept.
+            node_types (bool):
+                Whether to use semantic tags or top level concepts as classes. If set to False, all the
+                concepts are assigned the same class, so the class of a concept is not available to the GNN.
+            relation_types (bool):
+                Whether to distinguish the type of each relationship. If set to False, all the relationships
+                are assigned the same type.
         """ 
         # Store the SNOMED CT information
         self.snomed = snomed
@@ -75,8 +84,17 @@ class SnomedData(Dataset):
         # before calling the parent constructor, as process() is triggered from it
         self._excluded_subjects = set(excluded_subjects) if excluded_subjects is not None else set()
 
+        # Set whether to use node and relationship types. They must also be set before calling
+        # the parent constructor
+        self._node_types = node_types
+        self._relation_types = relation_types
+
         super(SnomedData, self).__init__(root, transform=None, pre_transform=None)
         self.data = torch.load(self.processed_paths[0], weights_only=False)
+
+        # The mappings are loaded from their own file, since process() is skipped when the
+        # processed files already exist
+        self.mappings = torch.load(self.processed_paths[1], weights_only=False)
 
     @property
     def raw_file_names(self):
@@ -87,12 +105,19 @@ class SnomedData(Dataset):
 
     @property
     def processed_file_names(self):
-        """ If these files are found in raw_dir, processing is skipped"""
-        # Use a different file when relationships are excluded, so that a cached full graph
-        # is never loaded by mistake (and vice versa)
+        """ If these files are found in processed_dir, processing is skipped. The first file stores
+            the graph and the second one the mappings."""
+        # Use different files depending on the options of the graph, so that a cached graph
+        # is never loaded by mistake
+        file_name = 'snomed_data'
         if self._excluded_subjects:
-            return 'snomed_data_excluded_subjects.pt'
-        return 'snomed_data.pt'
+            file_name += '_excluded_subjects'
+        if not self._node_types:
+            file_name += '_no_node_types'
+        if not self._relation_types:
+            file_name += '_no_relation_types'
+
+        return [file_name + '.pt', file_name + '_mappings.pt']
 
 
     def download(self):
@@ -105,9 +130,33 @@ class SnomedData(Dataset):
         # Preprocess the information in SNOMED CT to create the Heterogeneous Graph
         self.data = self.__preprocess_snomed()
 
-        # Save the data into the processed folder
+        # Save the data and the mappings into the processed folder
         torch.save(self.data, self.processed_paths[0])
+        torch.save(self.mappings, self.processed_paths[1])
 
+
+    def get_node_type(self, sct_id : int) -> str:
+        """Method to obtain the class of a concept in the graph, i.e., its node type.
+
+        Parameters:
+            sct_id (int):
+                Identifier of a concept in SNOMED CT.
+
+        Returns:
+            A string with the name of the class, which is the semantic tag or the FSN of the top level
+            concept, preprocessed. If node types are not used, the same class is returned for all concepts.
+        """
+        if not self._node_types:
+            return 'concept'
+
+        if self._class_as_semantic_tag:
+            hierarchy_fsn = self.snomed.get_semantic_type(sct_id)
+        else:
+            hierarchy_id = self.snomed.get_top_level_concept(sct_id)
+            hierarchy_fsn = self.snomed.get_fsn(hierarchy_id)
+
+        # Remove spaces and /
+        return preprocess_fsn(hierarchy_fsn)
 
     def __preprocess_snomed(self):
         """Method that handles everything related to preprocessing SNOMED CT. It extracts information about each
@@ -161,15 +210,8 @@ class SnomedData(Dataset):
 
         # We first iterate through the concepts to generate the mappings and feature vectors
         for concept_id in self.snomed.get_sct_concepts():
-            # Obtain the class ID and FSN the concept id belongs to
-            if self._class_as_semantic_tag:
-                subject_hierarchy_fsn = self.snomed.get_semantic_type(concept_id)
-            else:
-                subject_hierarchy_id = self.snomed.get_top_level_concept(concept_id) 
-                subject_hierarchy_fsn = self.snomed.get_fsn(subject_hierarchy_id)
-
-            # Remove spaces and /
-            subject_hierarchy_fsn = preprocess_fsn(subject_hierarchy_fsn)
+            # Obtain the class the concept belongs to
+            subject_hierarchy_fsn = self.get_node_type(concept_id)
 
             # We generate the feature vector for the given concept
             subject_feature_vector = self.__get_feature_vector(concept_id)
@@ -191,14 +233,8 @@ class SnomedData(Dataset):
         # to ensure that the index of a concept's ID is the same as the position of
         # its corresponding feature vector
         for concept_id in self.snomed.get_sct_concepts():
-            # Obtain the FSN of the subject concept's class
-            if self._class_as_semantic_tag:
-                subject_hierarchy_fsn = self.snomed.get_semantic_type(concept_id)
-            else:
-                subject_hierarchy_id = self.snomed.get_top_level_concept(concept_id) 
-                subject_hierarchy_fsn = self.snomed.get_fsn(subject_hierarchy_id)
-
-            subject_hierarchy_fsn = preprocess_fsn(subject_hierarchy_fsn)
+            # Obtain the subject concept's class
+            subject_hierarchy_fsn = self.get_node_type(concept_id)
 
             # Skip the outgoing relationships of excluded concepts (e.g., test concepts). The
             # concept remains in the graph as a node, so it still receives an embedding
@@ -207,21 +243,15 @@ class SnomedData(Dataset):
 
             # Iterate through the concept's relationships
             for rel_id, object_id in self.snomed.get_related_concepts(concept_id):
-                # Obtain the FSN of the object concept's class
-                if self._class_as_semantic_tag:
-                    object_hierarchy_fsn = self.snomed.get_semantic_type(object_id)
+                # Obtain the object concept's class
+                object_hierarchy_fsn = self.get_node_type(object_id)
+
+                # Obtain the type of the relation, which is its FSN after removing spaces and /,
+                # unless relationship types are not used
+                if self._relation_types:
+                    rel_fsn = preprocess_fsn(self.snomed.get_fsn(rel_id))
                 else:
-                    object_hierarchy_id = self.snomed.get_top_level_concept(object_id) 
-                    object_hierarchy_fsn = self.snomed.get_fsn(object_hierarchy_id)
-
-                # Remove spaces and /
-                object_hierarchy_fsn = preprocess_fsn(object_hierarchy_fsn)
-
-                # Obtain the FSN of the relation
-                rel_fsn = self.snomed.get_fsn(rel_id)
-
-                # Remove spaces and /
-                rel_fsn = preprocess_fsn(rel_fsn)
+                    rel_fsn = 'related_to'
 
                 # Obtain the index of the subject and object concept
                 subject_index = mappings[subject_hierarchy_fsn][concept_id]

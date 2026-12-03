@@ -10,7 +10,7 @@ from tensorflow.keras import backend as K
 
 from python_libraries.nn_embedding_classifier import EmbeddingClassifier
 from python_libraries.probing.config import ENCODERS, PROBES
-from python_libraries.probing.tasks import CLASSIFICATION_TASKS, create_input, load_dataset, load_approach_models
+from python_libraries.probing.tasks import CLASSIFICATION_TASKS, create_input, load_dataset, load_approach_models, standardize_inputs
 from python_libraries.snomed import Snomed
 
 # The current tasks that we are considering that require using classification are:
@@ -21,7 +21,7 @@ from python_libraries.snomed import Snomed
 # 5. Triple classification, i.e., given a triple <subject, relation, object>, whether it is valid or not
 #
 # Usage:
-#   python src/classification_tasks_nn.py --encoder <approach> [--tasks <tasks>] [--probe main|simple] [--iterations N]
+#   python src/classification_tasks_nn.py --encoder <approach> [--tasks <tasks>] [--probe main|simple|linear] [--iterations N] [--save_predictions]
 # Example:
 #   python src/classification_tasks_nn.py --encoder gnn_sim --tasks semantic_type top_level_hierarchy --iterations 10
 
@@ -39,9 +39,15 @@ parser.add_argument('--tasks', nargs='+', default=list(CLASSIFICATION_TASKS.keys
 parser.add_argument('--probe', default='main', choices=PROBES.keys(), help='Probe to use.')
 parser.add_argument('--iterations', type=int, default=10, help='Number of times each probe is trained and evaluated.')
 parser.add_argument('--results_path', default='results/', help='Folder where the results are stored.')
+parser.add_argument('--save_predictions', action='store_true', help='Save the predictions on the test set of each iteration.')
 args = parser.parse_args()
 
 os.makedirs(args.results_path, exist_ok=True)
+
+# The predictions are stored in their own folder inside the results folder
+predictions_path = args.results_path + 'predictions/'
+if args.save_predictions:
+    os.makedirs(predictions_path, exist_ok=True)
 
 # Load SNOMED CT
 snomed = Snomed(CONCEPTS_PATH, RELATIONS_PATH, DESCRIPTIONS_PATH)
@@ -71,6 +77,10 @@ for task_name in args.tasks:
 
     X_train = create_input(dataset_train, task['inputs'], approach_models, snomed)
     X_test = create_input(dataset_test, task['inputs'], approach_models, snomed)
+
+    # Standardize the inputs if the probe requires it, using only the statistics of the training data
+    if probe['standardize_inputs']:
+        standardize_inputs(X_train, X_test)
 
     print('Input data ready', flush=True)
 
@@ -119,6 +129,12 @@ for task_name in args.tasks:
             test_macro_f1 = round(f1_score(y_true, y_pred, labels=all_labels, average='macro', zero_division=0) * 100, 2)
             test_balanced_accuracy = round(balanced_accuracy_score(y_true, y_pred) * 100, 2)
 
+            # Save the predictions on the test set, together with the input columns and the true label
+            if args.save_predictions:
+                saved_predictions = dataset_test[task['inputs'] + [target_column]].copy()
+                saved_predictions['prediction'] = ohe.categories_[0][y_pred]
+                saved_predictions.to_csv(predictions_path + encoder_config['log_name'] + '_Task_' + target_column + '_iteration_' + str(iteration) + '.csv', sep=';', index=False)
+
             # Write to log
             log_output.write(str(probe['batch_size']) + ';' + str(probe['epochs']) + ';' + str(probe['dense_layers']) + ';' + str(probe['activation_function']) + ';' + str(probe['kernel_initializer']) + ';' + str(probe['dropout_layers']) + ';' + str(probe['batch_normalization']) + ';' + str(probe['regularization_type']) + ';' + str(probe['optimizer_function']) + ';' + str(probe['learning_rate']) + ';' + str(accuracy) + ';' + str(loss) + ';' + str(val_accuracy) + ';' + str(val_loss) + ';' + str(test_accuracy) + ';' + str(test_macro_f1) + ';' + str(test_balanced_accuracy) + '\n')
             log_output.flush()
@@ -127,3 +143,6 @@ for task_name in args.tasks:
         # Free memory before the next iteration
         del nn
         K.clear_session()
+
+    # Free the memory of the input data before the next task
+    del X_train, X_test

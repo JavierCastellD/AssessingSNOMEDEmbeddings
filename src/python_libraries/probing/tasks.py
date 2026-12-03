@@ -179,11 +179,101 @@ def create_input(dataset : pd.DataFrame, columns : list[str], approach_models : 
     Returns:
         A numpy array with one row per sample.
     '''
-    X = []
-    for sample in zip(*[dataset[column] for column in columns]):
-        embeddings = []
-        for column, sct_id in zip(columns, sample):
-            embeddings.append(get_embedding(approach_models, sct_id, snomed, is_relation=(column == 'relation_id')))
-        X.append(np.concatenate(embeddings))
+    X = None
+    start = 0
+    for column in columns:
+        # Obtain the embedding of each distinct identifier of the column only once
+        codes, unique_ids = pd.factorize(dataset[column])
+        unique_embeddings = np.array([get_embedding(approach_models, sct_id, snomed, is_relation=(column == 'relation_id'))
+                                      for sct_id in unique_ids], dtype=np.float32)
+        size = unique_embeddings.shape[1]
 
-    return np.array(X, dtype=np.float32)
+        # The input is created once with its final size and filled in place, column by column, so that
+        # several copies of it are not kept in memory at the same time
+        # All the embeddings must have the same size, as the probes expect it
+        if X is None:
+            X = np.empty((len(dataset), size * len(columns)), dtype=np.float32)
+        elif size != X.shape[1] // len(columns):
+            raise ValueError('The embeddings of column ' + column + ' have a different size than the rest.')
+        X[:, start:start + size] = unique_embeddings[codes]
+        start += size
+
+    return X
+
+
+def get_embeddings(approach_models : dict, sct_ids : list[int], snomed : Snomed, is_relation : bool = False) -> list[np.ndarray]:
+    '''Function to obtain the embeddings of a list of SNOMED CT concepts or relationships. Each distinct
+    identifier is only embedded once, as the same concept or relationship can appear in many samples.
+    
+    Parameters:
+        approach_models (dict):
+            Models used to obtain the embeddings, as returned by load_approach_models.
+        sct_ids (list):
+            Identifiers of the concepts or relationships in SNOMED CT.
+        snomed (Snomed):
+            SNOMED CT, used to obtain the descriptions and FSNs.
+        is_relation (bool):
+            Whether the identifiers are relationships, so that the relations model is used.
+    
+    Returns:
+        A list with the embedding of each identifier, in the same order.
+    '''
+    unique_embeddings = {sct_id : get_embedding(approach_models, sct_id, snomed, is_relation)
+                         for sct_id in set(sct_ids)}
+
+    return [unique_embeddings[sct_id] for sct_id in sct_ids]
+
+
+def standardize_inputs(X_train : np.ndarray, X_test : np.ndarray, chunk_size : int = 10000):
+    '''Function to standardize the inputs of the probe, so that each dimension has zero mean and unit variance.
+    The statistics are computed only on the training data, and both arrays are modified in place, in chunks
+    of rows, so that no copies of them are kept in memory.
+    
+    Parameters:
+        X_train (ndarray):
+            Input of the training data, as returned by create_input.
+        X_test (ndarray):
+            Input of the test data, as returned by create_input.
+        chunk_size (int):
+            Number of rows processed at the same time.
+    '''
+    # Compute the mean and standard deviation of each dimension in chunks, using float64 to avoid precision errors
+    total = np.zeros(X_train.shape[1], dtype=np.float64)
+    total_squares = np.zeros(X_train.shape[1], dtype=np.float64)
+    for start in range(0, X_train.shape[0], chunk_size):
+        chunk = X_train[start:start + chunk_size].astype(np.float64)
+        total += chunk.sum(axis=0)
+        total_squares += (chunk ** 2).sum(axis=0)
+
+    mean = total / X_train.shape[0]
+    std = np.sqrt(np.maximum(total_squares / X_train.shape[0] - mean ** 2, 0))
+
+    # Dimensions without variance are only centred
+    std[std < 1e-8] = 1.0
+    mean = mean.astype(np.float32)
+    std = std.astype(np.float32)
+
+    # Apply the same transformation to the training and test data
+    for X in (X_train, X_test):
+        for start in range(0, X.shape[0], chunk_size):
+            X[start:start + chunk_size] -= mean
+            X[start:start + chunk_size] /= std
+
+
+def normalize_rows(X : np.ndarray, chunk_size : int = 10000):
+    '''Function to L2-normalize each row of an array in place and scale it by the square root of its dimension,
+    so that its components have unit scale on average, as the standardized inputs. It is used for the targets of
+    the retrieval tasks, which are evaluated through cosine similarity, so neither the normalization nor the
+    scaling affects the evaluation. The array is processed in chunks of rows, so that no copies of it are kept
+    in memory.
+    
+    Parameters:
+        X (ndarray):
+            Array whose rows are normalized.
+        chunk_size (int):
+            Number of rows processed at the same time.
+    '''
+    scale = np.sqrt(X.shape[1])
+    for start in range(0, X.shape[0], chunk_size):
+        norms = np.linalg.norm(X[start:start + chunk_size], axis=1, keepdims=True)
+        X[start:start + chunk_size] *= scale / np.maximum(norms, 1e-12)

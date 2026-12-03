@@ -1,6 +1,6 @@
+import argparse
 import random
 
-import json
 import torch
 from torch_geometric.nn import SAGEConv, to_hetero
 from tqdm import tqdm
@@ -8,11 +8,28 @@ from tqdm import tqdm
 from python_libraries.embedding_models.embedding_model import EmbeddingModel, save_embeddings
 from python_libraries.embedding_models.sentencetransformer_EM import SentenceTransformerEM
 from python_libraries.snomed import Snomed, IS_A_ID
-from python_libraries.snomed_gnn_data import preprocess_fsn, SnomedData
+from python_libraries.snomed_gnn_data import SnomedData
 from python_libraries.embedding_models.fasttext_EM import FastTextEM
 
-DICTIONARY_PATH = 'train_gnn_mul_10_ep_no_test_edges_sct_dict.npz'
-GRAPH_ROOT = 'snomed_gnn_mul_no_test_edges/' 
+# Usage:
+#   python src/generate_gnn_embeddings.py [--decoder mul|sim] [--no_node_types] [--no_relation_types]
+# where --no_node_types assigns the same class to all the concepts, instead of their top level hierarchy,
+# and --no_relation_types assigns the same type to all the relationships. Using both options results
+# in a homogeneous graph.
+parser = argparse.ArgumentParser(description='Training of a GNN over SNOMED CT to generate concept embeddings.')
+parser.add_argument('--decoder', default='mul', choices=['mul', 'sim'], help='Operator used to compare two concepts during training: product (mul) or cosine similarity (sim).')
+parser.add_argument('--no_node_types', action='store_true', help='Use the same node type for all the concepts.')
+parser.add_argument('--no_relation_types', action='store_true', help='Use the same edge type for all the relationships.')
+args = parser.parse_args()
+
+NODE_TYPES = not args.no_node_types
+RELATION_TYPES = not args.no_relation_types
+
+# Suffix used to identify the variant of the graph in the file names
+GRAPH_SUFFIX = ('' if NODE_TYPES else '_no_node_types') + ('' if RELATION_TYPES else '_no_relation_types')
+
+DICTIONARY_PATH = 'train_gnn_' + args.decoder + '_10_ep_no_test_edges' + GRAPH_SUFFIX + '_sct_dict.npz'
+GRAPH_ROOT = 'snomed_gnn_' + args.decoder + '_no_test_edges' + GRAPH_SUFFIX + '/'
 EXCLUDED_SUBJECTS_PATH = 'datasets/test_concepts.txt'
 EMBEDDING_MODEL_PATH = 'models/full_st_minilm_3_neg_1_ep_sct_train.model'
 EMBEDDING_SIZE = 384
@@ -58,21 +75,27 @@ def decode(z, gnn_train_data : list[str, int, str, int], use_cosine_sim : bool =
     used to calculate the loss. If use_cosine_sim is True, it will use cosine similarity. Otherwise, it will use the sum of
     the product of the embeddings.
     """
-    embeddings_A = []
-    embeddings_B = []
+    # The embeddings of all node types are concatenated, so that the embeddings of all the pairs can be
+    # obtained at once, instead of one by one, which requires much less memory
+    offsets = {}
+    total_nodes = 0
+    for node_type in z.keys():
+        offsets[node_type] = total_nodes
+        total_nodes += z[node_type].shape[0]
+    all_embeddings = torch.cat([z[node_type] for node_type in z.keys()], 0)
 
-    for top_A, index_A, top_B, index_B in gnn_train_data:
-        emb_A = z[top_A][[index_A]]
-        embeddings_A.append(emb_A)
-        
-        emb_B = z[top_B][[index_B]]
-        embeddings_B.append(emb_B)
+    # Position of each concept of the pairs in the concatenated embeddings
+    positions_A = torch.tensor([offsets[top_A] + index_A for top_A, index_A, _, _ in gnn_train_data], device=all_embeddings.device)
+    positions_B = torch.tensor([offsets[top_B] + index_B for _, _, top_B, index_B in gnn_train_data], device=all_embeddings.device)
+
+    embeddings_A = all_embeddings[positions_A]
+    embeddings_B = all_embeddings[positions_B]
 
     if use_cosine_sim:
         sim_cos = torch.nn.CosineSimilarity(dim=1)
-        return sim_cos(torch.cat(embeddings_A, 0), torch.cat(embeddings_B, 0))
+        return sim_cos(embeddings_A, embeddings_B)
     else:
-        return (torch.cat(embeddings_A, 0) * torch.cat(embeddings_B, 0)).sum(dim=-1)
+        return (embeddings_A * embeddings_B).sum(dim=-1)
 
 def generate_train_tuples(snomed : Snomed, snomed_concepts : list[int], snomed_data : SnomedData) -> tuple[list[str, int, str, int], list[float]]:
     """Method to generate the tuples of concepts to train the GNN. Returns a list of tuples that can be used to train the GNN in the concept similarity task, and the
@@ -99,9 +122,8 @@ def generate_train_tuples(snomed : Snomed, snomed_concepts : list[int], snomed_d
 
     # We iterate through each SNOMED CT concept
     for sct_id in tqdm(snomed_concepts):
-        # For each one we obtain the top level concept
-        top_level_id_A = snomed.get_top_level_concept(sct_id)
-        top_level_A = preprocess_fsn(snomed.get_fsn(top_level_id_A))
+        # For each one we obtain its node type
+        top_level_A = snomed_data.get_node_type(sct_id)
 
         # And the index position in the GNN
         index_A = snomed_data.mappings[top_level_A][sct_id]
@@ -109,9 +131,8 @@ def generate_train_tuples(snomed : Snomed, snomed_concepts : list[int], snomed_d
         related_objs = []
         # Then, for each of that concept's related concepts
         for rel_id, obj_id in snomed.get_related_concepts(sct_id):
-            # We obtain the top level concept
-            top_level_id_B = snomed.get_top_level_concept(obj_id)
-            top_level_B = preprocess_fsn(snomed.get_fsn(top_level_id_B))
+            # We obtain its node type
+            top_level_B = snomed_data.get_node_type(obj_id)
 
             # Obtain the index position in the GNN
             index_B = snomed_data.mappings[top_level_B][obj_id]
@@ -134,9 +155,8 @@ def generate_train_tuples(snomed : Snomed, snomed_concepts : list[int], snomed_d
             random_sct_id = random.choice(snomed_concepts)
             while(random_sct_id in related_objs): random_sct_id = random.choice(snomed_concepts)
 
-            # We obtain the top level concept
-            top_level_id_B = snomed.get_top_level_concept(random_sct_id)
-            top_level_B = preprocess_fsn(snomed.get_fsn(top_level_id_B))
+            # We obtain its node type
+            top_level_B = snomed_data.get_node_type(random_sct_id)
             
             # Obtain the index position in the GNN
             index_B = snomed_data.mappings[top_level_B][random_sct_id]
@@ -167,7 +187,8 @@ with open(EXCLUDED_SUBJECTS_PATH, 'r') as file:
     for line in file.readlines():
         excluded_subjects.add(int(line))
 
-snomed_data = SnomedData(GRAPH_ROOT, snomed, embedding_model, excluded_subjects=excluded_subjects)
+snomed_data = SnomedData(GRAPH_ROOT, snomed, embedding_model, excluded_subjects=excluded_subjects,
+                         node_types=NODE_TYPES, relation_types=RELATION_TYPES)
 
 data = snomed_data.data
 
@@ -204,7 +225,7 @@ for epoch in range(EPOCHS):
     # The positive pairs are always the same, but the negative ones change each iteration
     gnn_data, labels = generate_train_tuples(snomed, concepts_in_scope, snomed_data)
 
-    out = decode(z, gnn_data, use_cosine_sim=False).view(-1)
+    out = decode(z, gnn_data, use_cosine_sim=(args.decoder == 'sim')).view(-1)
     loss = criterion(out, torch.tensor(labels, dtype=torch.float, device=device))
     loss.backward()
     optimizer.step()
@@ -218,9 +239,8 @@ embeddings = model.forward(data.x_dict, data.edge_index_dict)
 print('Storing embeddings')
 concept_dict = {}
 for concept_id in tqdm(snomed.get_sct_concepts(metadata=False)):
-    # For each one we obtain the top level concept
-    top_level_id = snomed.get_top_level_concept(concept_id)
-    top_level = preprocess_fsn(snomed.get_fsn(top_level_id))
+    # For each one we obtain its node type
+    top_level = snomed_data.get_node_type(concept_id)
 
     # And the index position in the GNN
     index = snomed_data.mappings[top_level][concept_id]
