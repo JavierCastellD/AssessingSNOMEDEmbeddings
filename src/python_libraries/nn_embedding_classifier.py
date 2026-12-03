@@ -2,6 +2,8 @@ import keras
 from keras import regularizers, optimizers
 from keras.layers import InputLayer, Dense, Activation, Dropout, BatchNormalization
 
+from python_libraries.nn_utils import BatchSequence, predict_in_chunks
+
 DEFAULT_LOSS_FUNCTION = 'categorical_crossentropy'
 DEFAULT_OPTIMIZER_FUNCTION = 'adam'
 
@@ -172,13 +174,15 @@ class EmbeddingClassifier:
         Returns:
             A History keras object, which records the training and validation loss and metrics values at successive epochs.
         """
+        # The data is provided in batches, so that only one batch at a time is copied to the GPU
+        train_data = BatchSequence(X_train, y_train, self.batch_size, shuffle=True)
+
         if X_dev is not None and y_dev is not None:
-            history = self.model.fit(X_train, y_train, batch_size=self.batch_size,
-                                     epochs=self.epochs, verbose=verbose,
-                                     validation_data=(X_dev, y_dev))
+            dev_data = BatchSequence(X_dev, y_dev, self.batch_size, shuffle=False)
+            history = self.model.fit(train_data, epochs=self.epochs, verbose=verbose,
+                                     validation_data=dev_data)
         else:
-            history = self.model.fit(X_train, y_train, batch_size=self.batch_size,
-                                     epochs=self.epochs, verbose=verbose)
+            history = self.model.fit(train_data, epochs=self.epochs, verbose=verbose)
 
         return history
 
@@ -194,8 +198,8 @@ class EmbeddingClassifier:
         Returns:
             Returns a list of size consistent with X_test with the predictions.
         """
-        # Perform the prediction
-        return self.model.predict(X_test, verbose=verbose)
+        # Perform the prediction in chunks
+        return predict_in_chunks(self.model, X_test)
     
     def evaluate(self, X, y, verbose : int = 1):
         """Method to predict and evaluate using input data X, and target data y.
@@ -212,4 +216,4 @@ class EmbeddingClassifier:
             A list of scalars.
         """
         # Perform the evaluation
-        return self.model.evaluate(X, y, verbose=verbose)
+        return self.model.evaluate(BatchSequence(X, y, self.batch_size, shuffle=False), verbose=verbose)

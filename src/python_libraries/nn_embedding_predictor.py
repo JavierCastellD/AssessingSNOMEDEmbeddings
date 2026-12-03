@@ -1,9 +1,10 @@
-import faiss
 import keras
 from keras import regularizers, optimizers
 from keras.layers import InputLayer, Dense, Activation, Dropout, BatchNormalization
 import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
+
+from python_libraries.nn_utils import BatchSequence, TensorFlowIndex, normalize_L2, predict_in_chunks
 
 DEFAULT_LOSS_FUNCTION = 'mean_absolute_error'
 DEFAULT_OPTIMIZER_FUNCTION = 'adam'
@@ -32,7 +33,7 @@ class EmbeddingPredictor:
                  kernel_initializer : str = 'glorot_uniform', batch_normalization : str = None,
                  regularization_type : str = None, l1_regularization : float = 0.01, l2_regularization : float = 0.01,
                  optimizer_function : str = 'adam', learning_rate : float = 0.001,
-                 relation_prediction : bool = True, rules : dict = None):
+                 relation_prediction : bool = True, rules : dict = None, search_backend : str = 'faiss'):
         """
         Parameters:
             embedding_space (dict):
@@ -71,6 +72,9 @@ class EmbeddingPredictor:
             rules (dict):
                 Two level dictionary used for filtering the possible options in the prediction. The two keys are
                 the elements used in the Neural Network, while the value is a set of options for that input.
+            search_backend (str):
+                Library used to search for the most similar embeddings of the embedding space: 'faiss', which runs
+                on the CPU, or 'tensorflow', which runs on the GPU when one is available. Both perform an exact search.
             
         """
         # Set the embedding space, so that after predicting the embedding, the similarity is
@@ -134,12 +138,21 @@ class EmbeddingPredictor:
         embedding_values = list(embedding_space.values())
         self.index2sct = list(embedding_space.keys())
         
-        # We use Faiss for fast similarity search, so we need to normalize the embeddings first
+        # Create the index used for the similarity search, either with faiss or with TensorFlow. Both have
+        # the same interface, and perform an exact search of the highest inner product
+        if search_backend == 'faiss':
+            import faiss
+            self.normalize = faiss.normalize_L2
+            self.faiss_index = faiss.index_factory(self.embedding_size, "Flat", faiss.METRIC_INNER_PRODUCT)
+        elif search_backend == 'tensorflow':
+            self.normalize = normalize_L2
+            self.faiss_index = TensorFlowIndex(self.embedding_size)
+        else:
+            raise ValueError('Unknown search backend: ' + str(search_backend))
+
+        # The embeddings are normalized, so that the inner product is the cosine similarity
         faiss_embeddings = np.array(embedding_values).astype(np.float32)
-        faiss.normalize_L2(faiss_embeddings)
-        
-        self.faiss_index = faiss.index_factory(self.embedding_size, "Flat", faiss.METRIC_INNER_PRODUCT)
-        self.faiss_index.ntotal
+        self.normalize(faiss_embeddings)
         
         self.faiss_index.add(faiss_embeddings)
 
@@ -212,13 +225,15 @@ class EmbeddingPredictor:
         Returns:
             A History keras object, which records the training and validation loss and metrics values at successive epochs.
         """
+        # The data is provided in batches, so that only one batch at a time is copied to the GPU
+        train_data = BatchSequence(X_train, y_train, self.batch_size, shuffle=True)
+
         if X_dev is not None and y_dev is not None:
-            history = self.model.fit(X_train, y_train, batch_size=self.batch_size,
-                                     epochs=self.epochs, verbose=verbose,
-                                     validation_data=(X_dev, y_dev))
+            dev_data = BatchSequence(X_dev, y_dev, self.batch_size, shuffle=False)
+            history = self.model.fit(train_data, epochs=self.epochs, verbose=verbose,
+                                     validation_data=dev_data)
         else:
-            history = self.model.fit(X_train, y_train, batch_size=self.batch_size,
-                                     epochs=self.epochs, verbose=verbose)
+            history = self.model.fit(train_data, epochs=self.epochs, verbose=verbose)
 
         return history
 
@@ -249,12 +264,12 @@ class EmbeddingPredictor:
         predicted_values = []
         
         # Perform the prediction
-        prediction = self.model.predict(X_test)
+        prediction = predict_in_chunks(self.model, X_test)
 
         # Perform the cosine similarity searching between the prediction and the embeddings from the target space
         # We use FAISS here now
         q_vectors = np.array(prediction).astype(np.float32)
-        faiss.normalize_L2(q_vectors)
+        self.normalize(q_vectors)
         
         sim_values, index = self.faiss_index.search(q_vectors, 10)
         
@@ -304,7 +319,7 @@ class EmbeddingPredictor:
         predicted_values = []
         
         # Perform the prediction
-        prediction = self.model.predict(X_test)
+        prediction = predict_in_chunks(self.model, X_test)
 
         # Perform the cosine similarity searching between the prediction and the embeddings from the target space
         similarity_values = cosine_similarity(prediction, space_embeddings)
