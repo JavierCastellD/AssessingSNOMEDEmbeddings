@@ -26,3 +26,5 @@ read_file.py
 /old_scripts
 *claude*
 /old_splits
+results/
+predictions/
