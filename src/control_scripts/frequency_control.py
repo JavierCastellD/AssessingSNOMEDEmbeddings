@@ -28,6 +28,9 @@ from python_libraries.probing.tasks import CLASSIFICATION_TASKS, RETRIEVAL_TASKS
 # 3. Object prediction: the objects are ranked by how often they occur with the relationship of the sample in the
 #    training data. Objects that do not appear in the training data cannot be retrieved.
 #
+# For the binary tasks, the number of distinct objects of the positive training samples and the proportion of these
+# samples covered by the most frequent objects are also reported, to assess how concentrated the objects are.
+#
 # The training data includes the training and development partitions, as in the probing scripts.
 #
 # Usage:
@@ -35,6 +38,9 @@ from python_libraries.probing.tasks import CLASSIFICATION_TASKS, RETRIEVAL_TASKS
 
 # Label of the correct samples in the binary tasks
 POSITIVE_LABEL = 'YES'
+
+# Number of most frequent objects considered to measure how concentrated the objects of the positive samples are
+N_TOP_OBJECTS = 200
 
 # Columns that form the key of each sample in the binary tasks
 BINARY_TASKS_KEYS = {
@@ -74,7 +80,9 @@ def binary_task(task_name : str) -> dict:
 
     Returns:
         A dictionary with the threshold, the proportion of test samples whose key appears in the training data,
-        and the accuracy for the test samples with seen and unseen keys, and overall.
+        and the accuracy for the test samples with seen and unseen keys, and overall. It also contains the number
+        of distinct objects of the positive training samples, and the proportion of these samples whose object is
+        one of the N_TOP_OBJECTS most frequent ones.
     '''
     task = CLASSIFICATION_TASKS[task_name]
     dataset_train, dataset_test = load_dataset(task)
@@ -98,9 +106,14 @@ def binary_task(task_name : str) -> dict:
     y_pred = test_counts > threshold
     correct = y_pred == y_test
 
+    # Concentration of the objects of the positive training samples
+    object_counts = dataset_train.loc[y_train, 'object_id'].value_counts()
+    top_objects_share = object_counts.head(N_TOP_OBJECTS).sum() / object_counts.sum()
+
     return {'Task' : task_name, 'Threshold' : int(threshold), 'Seen keys' : percentage(seen.mean()),
             'Accuracy seen' : percentage(correct[seen].mean()), 'Accuracy unseen' : percentage(correct[~seen].mean()),
-            'Accuracy' : percentage(correct.mean())}
+            'Accuracy' : percentage(correct.mean()), 'Distinct objects' : len(object_counts),
+            'Positives top ' + str(N_TOP_OBJECTS) : percentage(top_objects_share)}
 
 
 def hits(rankings : list[list], true_ids : list, k : int, mask : np.ndarray = None) -> float:
